@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cctype>
@@ -88,6 +89,7 @@ struct Identity {
     uid_t uid = 0;
     gid_t gid = 0;
     std::string username;
+    std::vector<gid_t> groups;
     in6_addr source{};
 };
 
@@ -95,6 +97,10 @@ volatile sig_atomic_t g_active_children = 0;
 
 using SteadyClock = std::chrono::steady_clock;
 constexpr int kConnectRetryDelayMs = 10;
+constexpr std::size_t kDefaultPasswdBufferBytes = 16 * 1024;
+constexpr std::size_t kMaxPasswdBufferBytes = 1024 * 1024;
+constexpr int kInitialNssGroupSlots = 16;
+constexpr int kMaxNssGroups = 256;
 
 bool retryable_tcp_tuple_error(int error) {
     return error == EADDRINUSE || error == EADDRNOTAVAIL;
@@ -228,30 +234,112 @@ bool canonical_username_to_ipv6(const std::string &username, in6_addr *address) 
            !IN6_IS_ADDR_LINKLOCAL(address);
 }
 
-bool resolve_identity(uid_t uid, Identity *identity) {
+bool lookup_identity_account(uid_t uid, Identity *identity) {
     long hint = sysconf(_SC_GETPW_R_SIZE_MAX);
-    std::size_t buffer_size = hint > 0 ? static_cast<std::size_t>(hint) : 16384;
-    std::vector<char> buffer(buffer_size);
-    passwd entry{};
-    passwd *result = nullptr;
-    int rc = getpwuid_r(uid, &entry, buffer.data(), buffer.size(), &result);
-    if (rc != 0 || result == nullptr || result->pw_name == nullptr) {
+    if (hint > static_cast<long>(kMaxPasswdBufferBytes)) {
         return false;
     }
-    Identity resolved;
-    resolved.uid = uid;
-    resolved.gid = result->pw_gid;
-    resolved.username = result->pw_name;
-    if (!canonical_username_to_ipv6(resolved.username, &resolved.source)) {
+    std::size_t buffer_size = hint > 0
+        ? static_cast<std::size_t>(hint)
+        : kDefaultPasswdBufferBytes;
+    if (buffer_size == 0) {
+        buffer_size = kDefaultPasswdBufferBytes;
+    }
+    for (;;) {
+        std::vector<char> buffer(buffer_size);
+        passwd entry{};
+        passwd *result = nullptr;
+        int rc = getpwuid_r(uid, &entry, buffer.data(), buffer.size(), &result);
+        if (rc == ERANGE && buffer_size < kMaxPasswdBufferBytes) {
+            buffer_size = std::min(buffer_size * 2, kMaxPasswdBufferBytes);
+            continue;
+        }
+        if (rc != 0 || result == nullptr || result->pw_name == nullptr ||
+            result->pw_uid != uid) {
+            return false;
+        }
+        Identity resolved;
+        resolved.uid = uid;
+        resolved.gid = result->pw_gid;
+        resolved.username = result->pw_name;
+        if (!canonical_username_to_ipv6(resolved.username, &resolved.source)) {
+            return false;
+        }
+        *identity = std::move(resolved);
+        return true;
+    }
+}
+
+bool load_identity_groups(Identity *identity) {
+    int count = kInitialNssGroupSlots;
+    std::vector<gid_t> groups(static_cast<std::size_t>(count));
+    int rc = getgrouplist(identity->username.c_str(), identity->gid, groups.data(), &count);
+    if (rc < 0) {
+        if (count <= 0 || count > kMaxNssGroups) {
+            return false;
+        }
+        groups.resize(static_cast<std::size_t>(count));
+        int exact_count = count;
+        rc = getgrouplist(
+            identity->username.c_str(), identity->gid, groups.data(), &exact_count);
+        if (rc < 0 || exact_count <= 0 || exact_count > count) {
+            return false;
+        }
+        count = exact_count;
+    }
+    if (count <= 0 || count > kMaxNssGroups ||
+        static_cast<std::size_t>(count) > groups.size()) {
         return false;
     }
-    *identity = resolved;
+    groups.resize(static_cast<std::size_t>(count));
+    std::sort(groups.begin(), groups.end());
+    if (std::adjacent_find(groups.begin(), groups.end()) != groups.end() ||
+        !std::binary_search(groups.begin(), groups.end(), identity->gid)) {
+        return false;
+    }
+    identity->groups = std::move(groups);
     return true;
 }
 
+bool resolve_identity(uid_t uid, Identity *identity) {
+    Identity resolved;
+    if (!lookup_identity_account(uid, &resolved) || !load_identity_groups(&resolved)) {
+        return false;
+    }
+
+    // The passwd and group files are published independently. Re-read the
+    // account after group expansion so a concurrent UID/name/primary-GID
+    // remap cannot produce credentials assembled from two identities.
+    Identity confirmed;
+    if (!lookup_identity_account(uid, &confirmed) ||
+        confirmed.username != resolved.username || confirmed.gid != resolved.gid ||
+        std::memcmp(&confirmed.source, &resolved.source, sizeof(resolved.source)) != 0) {
+        return false;
+    }
+    *identity = std::move(resolved);
+    return true;
+}
+
+bool current_groups_match(const std::vector<gid_t> &expected) {
+    int count = getgroups(0, nullptr);
+    if (count <= 0 || count > kMaxNssGroups ||
+        static_cast<std::size_t>(count) != expected.size()) {
+        return false;
+    }
+    std::vector<gid_t> actual(static_cast<std::size_t>(count));
+    if (getgroups(count, actual.data()) != count) {
+        return false;
+    }
+    std::sort(actual.begin(), actual.end());
+    return actual == expected;
+}
+
 bool drop_privileges(const Identity &identity) {
+    if (identity.groups.empty() || identity.groups.size() > kMaxNssGroups) {
+        return false;
+    }
     if (prctl(PR_SET_KEEPCAPS, 0L, 0L, 0L, 0L) < 0 ||
-        setgroups(0, nullptr) < 0 ||
+        setgroups(identity.groups.size(), identity.groups.data()) < 0 ||
         setresgid(identity.gid, identity.gid, identity.gid) < 0 ||
         setresuid(identity.uid, identity.uid, identity.uid) < 0 ||
         prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) < 0) {
@@ -264,7 +352,10 @@ bool drop_privileges(const Identity &identity) {
         return false;
     }
     return real_uid == identity.uid && effective_uid == identity.uid && saved_uid == identity.uid &&
-           real_gid == identity.gid && effective_gid == identity.gid && saved_gid == identity.gid;
+           real_gid == identity.gid && effective_gid == identity.gid && saved_gid == identity.gid &&
+           current_groups_match(identity.groups) &&
+           prctl(PR_GET_KEEPCAPS, 0L, 0L, 0L, 0L) == 0 &&
+           prctl(PR_GET_NO_NEW_PRIVS, 0L, 0L, 0L, 0L) == 1;
 }
 
 ResponseV1 make_response(Status status, std::uint64_t request_id, int system_errno,

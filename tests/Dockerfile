@@ -2,7 +2,7 @@ FROM golang:1.25.13-bookworm
 
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      build-essential ca-certificates git iproute2 nftables openssh-client openssl \
+      build-essential ca-certificates git iproute2 iptables nftables openssh-client openssl \
       passwd python3 shellcheck \
  && rm -rf /var/lib/apt/lists/*
 

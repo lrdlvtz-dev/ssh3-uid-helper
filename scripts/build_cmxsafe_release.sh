@@ -164,7 +164,7 @@ jq -n \
         "udp-connect",
         "tcp-listen-accept",
         "udp-bind",
-        "supplementary-group-clearing",
+        "nss-supplementary-gid-socket-credentials-v1",
         "scm-rights",
         "cmxsafe-endpoint-lease-protocol-v1",
         "canonical-ipv6-endpoint-alias-leases",

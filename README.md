@@ -35,6 +35,7 @@ The authenticated UID is the only identity sent by SSH3:
 ```text
 authenticated UID
   -> local passwd entry
+  -> bounded NSS primary and supplementary GID vector
   -> canonical 32-hex username
   -> canonical source IPv6
   -> bind(canonical IPv6, ephemeral, requested source, or service port)
@@ -42,19 +43,37 @@ authenticated UID
   -> SCM_RIGHTS back to SSH3
 ```
 
-The request cannot supply a GID or source address. The daemon obtains the
-primary GID and username with `getpwuid_r()` and accepts only a lowercase
-32-hex username. For example:
+The request cannot supply a GID, supplementary group or source address. The
+daemon obtains the primary GID and username with `getpwuid_r()`, accepts only a
+lowercase 32-hex username, and independently expands the account's current NSS
+group vector with `getgrouplist()` for every helper request. The bounded vector
+must contain the primary GID, contain no duplicate GIDs and have at most 256
+entries. A changed UID/name/primary-GID mapping, an inconsistent result or an
+oversized group vector fails closed before socket creation. For example:
 
 ```text
 username: 7101f6db2b3978940000aa5500000001
 IPv6:     7101:f6db:2b39:7894:0000:aa55:0000:0001
 ```
 
-Before creating the network socket, the worker clears supplementary groups,
-drops its real/effective/saved GID and UID, disables retained capabilities and
-sets `no_new_privs`. Only then does it create an `AF_INET6` socket, bind the
-canonical source address and connect to the requested destination.
+Before creating the network socket, the worker installs exactly that bounded
+group vector, drops its real/effective/saved GID and UID, disables retained
+capabilities and sets `no_new_privs`. It verifies the resulting UID, primary
+GID, complete group vector, keep-caps state and `no_new_privs` state. Only then
+does it create an `AF_INET6` socket, bind the canonical source address and
+connect to the requested destination.
+
+NSS membership is deliberately evaluated in the short-lived worker for each
+new connect, bind, listen or accept operation; it is not cached by the root
+accept loop and is not supplied by the SSH3 peer. Once an updated group
+database is visible and acknowledged, requests whose NSS snapshot starts
+after that boundary no longer receive a removed GID. A concurrent request that
+already captured its NSS snapshot retains that snapshot, even if its socket is
+created later. Sockets already created likewise retain the kernel credential
+snapshot attached to their open file description until they close. The
+component manifest advertises this behavior as
+`nss-supplementary-gid-socket-credentials-v1`; releases with the former
+`supplementary-group-clearing` behavior do not satisfy that capability.
 
 The gateway is a proxy, not a router. The helper creates sockets that originate
 inside the gateway namespace. It never forwards L3 packets and does not require

@@ -8,26 +8,45 @@ tmp_dir=$(mktemp -d)
 identity=fd000000000000000000000000000010
 identity_uid=45678
 identity_gid=45678
+identity_supplementary_group=cmxsafe-gid-authorized
+identity_supplementary_gid=64102
+nonmember_identity=fd000000000000000000000000000011
+nonmember_uid=45680
+nonmember_gid=45680
 service_identity=fd000000000000000000000000000020
 service_uid=45679
 service_gid=45679
 daemon_pid=""
 service_pid=""
+held_pid=""
 slow_pids=""
+group_backup=""
+gid_chain=CMXSSH3_GID
 
 cleanup() {
-    for pid in $slow_pids $daemon_pid $service_pid; do
+    for pid in $slow_pids $held_pid $daemon_pid $service_pid; do
         if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null || true
         fi
     done
     wait 2>/dev/null || true
+    ip6tables-nft -w 5 -t filter -D OUTPUT -s fd00::/16 -d fd00::20/128 \
+        -p tcp --dport 18443 -j "$gid_chain" 2>/dev/null || true
+    ip6tables-nft -w 5 -t filter -F "$gid_chain" 2>/dev/null || true
+    ip6tables-nft -w 5 -t filter -X "$gid_chain" 2>/dev/null || true
     nft delete table inet cmxsafe_helper_skuid 2>/dev/null || true
     nft delete table inet cmxsafe_helper_test 2>/dev/null || true
+    if [ -n "$group_backup" ] && [ -f "$group_backup" ]; then
+        cat "$group_backup" >/etc/group
+    fi
     ip -6 addr del fd00::10/128 dev lo 2>/dev/null || true
+    ip -6 addr del fd00::11/128 dev lo 2>/dev/null || true
     ip -6 addr del fd00::20/128 dev lo 2>/dev/null || true
     userdel "$identity" 2>/dev/null || true
+    userdel "$nonmember_identity" 2>/dev/null || true
     groupdel "$identity" 2>/dev/null || true
+    groupdel "$nonmember_identity" 2>/dev/null || true
+    groupdel "$identity_supplementary_group" 2>/dev/null || true
     userdel "$service_identity" 2>/dev/null || true
     groupdel "$service_identity" 2>/dev/null || true
     rm -rf "$tmp_dir"
@@ -36,6 +55,8 @@ trap cleanup EXIT INT TERM
 
 command -v useradd >/dev/null
 command -v ip >/dev/null
+command -v ip6tables-nft >/dev/null
+command -v gpasswd >/dev/null
 [ "$(id -u)" -eq 0 ]
 
 # A zero receive timeout disables SO_RCVTIMEO and would let slow clients hold
@@ -47,11 +68,16 @@ fi
 
 groupadd -g "$identity_gid" "$identity"
 useradd -M -u "$identity_uid" -g "$identity_gid" -s /usr/sbin/nologin "$identity"
+groupadd -g "$identity_supplementary_gid" "$identity_supplementary_group"
+usermod -a -G "$identity_supplementary_group" "$identity"
+groupadd -g "$nonmember_gid" "$nonmember_identity"
+useradd -M -u "$nonmember_uid" -g "$nonmember_gid" -s /usr/sbin/nologin "$nonmember_identity"
 groupadd -g "$service_gid" "$service_identity"
 useradd -M -u "$service_uid" -g "$service_gid" -s /usr/sbin/nologin "$service_identity"
 chown root:"$identity_gid" "$tmp_dir"
 chmod 0750 "$tmp_dir"
 ip -6 addr add fd00::10/128 dev lo nodad
+ip -6 addr add fd00::11/128 dev lo nodad
 ip -6 addr add fd00::20/128 dev lo nodad
 
 "$binary" \
@@ -168,6 +194,74 @@ if missing:
     raise SystemExit(f"Netfilter did not observe expected socket UIDs: {missing}; {counters}")
 '
 nft delete table inet cmxsafe_helper_skuid
+
+# The helper must re-evaluate the controlled NSS group database for every new
+# socket and carry only that bounded credential vector into the socket's
+# file credentials. First prove that an oversized NSS result fails before a
+# descriptor is created, then restore the exact account database.
+group_backup="$tmp_dir/group.before-overflow"
+cp -p /etc/group "$group_backup"
+overflow_index=0
+while [ "$overflow_index" -lt 256 ]; do
+    printf 'cmxsafe-overflow-%s:x:%s:%s\n' \
+        "$overflow_index" "$((70000 + overflow_index))" "$identity" >>/etc/group
+    overflow_index=$((overflow_index + 1))
+done
+python3 "$repo/tests/helper_client.py" identity-rejected \
+    "$tmp_dir/helper.sock" "$identity_uid"
+cat "$group_backup" >/etc/group
+group_backup=""
+
+# Exercise the exact xt_owner primitive consumed by CMXsafe GID Security
+# Contexts. The member has a distinct primary GID; a non-member must not match.
+ip6tables-nft -m owner --help 2>&1 | grep -Fq -- '--suppl-groups'
+id -G "$identity" | tr ' ' '\n' | grep -Fxq "$identity_supplementary_gid"
+if id -G "$nonmember_identity" | tr ' ' '\n' | grep -Fxq "$identity_supplementary_gid"; then
+    echo "non-member unexpectedly carries the authorized supplementary GID" >&2
+    exit 1
+fi
+ip6tables-nft -w 5 -t filter -N "$gid_chain"
+ip6tables-nft -w 5 -t filter -I OUTPUT 1 -s fd00::/16 -d fd00::20/128 \
+    -p tcp --dport 18443 -j "$gid_chain"
+ip6tables-nft -w 5 -t filter -A "$gid_chain" \
+    -m owner --gid-owner "$identity_supplementary_gid" --suppl-groups -j ACCEPT
+ip6tables-nft -w 5 -t filter -A "$gid_chain" -j REJECT
+
+python3 "$repo/tests/helper_client.py" tcp-blocked \
+    "$tmp_dir/helper.sock" "$nonmember_uid"
+python3 "$repo/tests/helper_client.py" hold-tcp \
+    "$tmp_dir/helper.sock" "$identity_uid" \
+    "$tmp_dir/held.ready" "$tmp_dir/held.continue" &
+held_pid=$!
+for _ in $(seq 1 50); do
+    [ -f "$tmp_dir/held.ready" ] && break
+    sleep 0.1
+done
+[ -f "$tmp_dir/held.ready" ]
+
+# Removal applies to credentials captured by later helper requests. The
+# already-created socket retains its immutable kernel credential snapshot.
+gpasswd -d "$identity" "$identity_supplementary_group" >/dev/null
+if id -G "$identity" | tr ' ' '\n' | grep -Fxq "$identity_supplementary_gid"; then
+    echo "supplementary GID remained after membership removal" >&2
+    exit 1
+fi
+python3 "$repo/tests/helper_client.py" tcp-blocked \
+    "$tmp_dir/helper.sock" "$identity_uid"
+: >"$tmp_dir/held.continue"
+wait "$held_pid"
+held_pid=""
+
+ip6tables-nft -w 5 -t filter -L "$gid_chain" -v -n -x >"$tmp_dir/gid-rules.txt"
+awk '$3 == "ACCEPT" && $1 + 0 > 0 { seen = 1 } END { exit !seen }' \
+    "$tmp_dir/gid-rules.txt"
+awk '$3 == "REJECT" && $1 + 0 > 0 { seen = 1 } END { exit !seen }' \
+    "$tmp_dir/gid-rules.txt"
+ip6tables-nft -w 5 -t filter -D OUTPUT -s fd00::/16 -d fd00::20/128 \
+    -p tcp --dport 18443 -j "$gid_chain"
+ip6tables-nft -w 5 -t filter -F "$gid_chain"
+ip6tables-nft -w 5 -t filter -X "$gid_chain"
+echo 'supplementary-GID NSS credential lifecycle passed'
 
 python3 "$repo/tests/helper_client.py" invalid-identity "$tmp_dir/helper.sock"
 python3 "$repo/tests/helper_client.py" malformed "$tmp_dir/helper.sock"

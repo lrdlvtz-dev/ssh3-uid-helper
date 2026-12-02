@@ -16,7 +16,12 @@ repo=$(cd -- "$repo/.." && pwd)
 grep -Fq 'SOCK_SEQPACKET' "$repo/src/helper_daemon_v2.cpp"
 grep -Fq '/run/ssh3-helper/helper.sock' "$repo/src/helper_daemon_v2.cpp"
 grep -Fq 'getpwuid_r' "$repo/src/helper_daemon_v2.cpp"
-grep -Fq 'setgroups(0, nullptr)' "$repo/src/helper_daemon_v2.cpp"
+grep -Fq 'getgrouplist' "$repo/src/helper_daemon_v2.cpp"
+grep -Fq 'kMaxNssGroups = 256' "$repo/src/helper_daemon_v2.cpp"
+grep -Fq 'setgroups(identity.groups.size(), identity.groups.data())' "$repo/src/helper_daemon_v2.cpp"
+grep -Fq 'current_groups_match(identity.groups)' "$repo/src/helper_daemon_v2.cpp"
+grep -Fq 'PR_GET_NO_NEW_PRIVS' "$repo/src/helper_daemon_v2.cpp"
+grep -Fq 'nss-supplementary-gid-socket-credentials-v1' "$repo/scripts/build_cmxsafe_release.sh"
 grep -Fq 'bind(socket_fd.value' "$repo/src/helper_daemon_v2.cpp"
 grep -Fq 'AF_INET6' "$repo/src/helper_daemon_v2.cpp"
 grep -Fq 'IPV6_V6ONLY' "$repo/src/helper_daemon_v2.cpp"
@@ -43,6 +48,12 @@ if grep -Eq 'gid=|host=|sscanf' "$repo/src/helper_daemon_v2.cpp" "$repo/src/dial
 fi
 if grep -Eq 'AF_INET[^6]' "$repo/src/helper_daemon_v2.cpp"; then
     echo 'IPv4 socket family remains in the daemon' >&2
+    exit 1
+fi
+
+if grep -Fq 'setgroups(0, nullptr)' "$repo/src/helper_daemon_v2.cpp" ||
+   grep -Fq 'supplementary-group-clearing' "$repo/scripts/build_cmxsafe_release.sh"; then
+    echo 'legacy supplementary-group clearing remains in the helper release contract' >&2
     exit 1
 fi
 

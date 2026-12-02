@@ -231,6 +231,27 @@ def fixed_tcp_tuple_reuse(path, uid):
     assert elapsed < 0.75, elapsed
 
 
+def hold_tcp_across_membership_change(path, uid, ready_path, continue_path):
+    identity_socket = exchange(
+        path, uid, 1, "fd00::20", 18443, keep_socket=True
+    )
+    identity_socket.settimeout(5)
+    ready_fd = os.open(ready_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(ready_fd, "w", encoding="ascii") as ready:
+        ready.write("ready\n")
+    deadline = time.monotonic() + 10
+    while not os.path.exists(continue_path):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("membership-change continuation marker was not published")
+        time.sleep(0.05)
+    try:
+        message = b"existing-socket-retains-groups"
+        identity_socket.sendall(message)
+        assert identity_socket.recv(len(message)) == message
+    finally:
+        identity_socket.close()
+
+
 def service_conflicts(path, service_uid):
     for operation, port in ((3, 18443), (4, 15353)):
         payload = REQUEST.pack(
@@ -332,6 +353,8 @@ if __name__ == "__main__":
         exchange(path, int(sys.argv[3]), 2, "fd00::20", 15353)
     elif command == "invalid-identity":
         exchange(path, 0, 1, "fd00::20", 18443, expected_status=3)
+    elif command == "identity-rejected":
+        exchange(path, int(sys.argv[3]), 1, "fd00::20", 18443, expected_status=3)
     elif command == "tcp-blocked":
         exchange(path, int(sys.argv[3]), 1, "fd00::20", 18443, expected_status=5)
     elif command == "udp-blocked":
@@ -350,6 +373,10 @@ if __name__ == "__main__":
         protocol_versions_and_source_ports(path, int(sys.argv[3]))
     elif command == "tcp-fixed-reuse":
         fixed_tcp_tuple_reuse(path, int(sys.argv[3]))
+    elif command == "hold-tcp":
+        hold_tcp_across_membership_change(
+            path, int(sys.argv[3]), sys.argv[4], sys.argv[5]
+        )
     elif command == "unauthorized":
         unauthorized(path)
     else:
