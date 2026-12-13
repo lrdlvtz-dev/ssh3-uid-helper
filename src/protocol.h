@@ -16,6 +16,8 @@ enum class Operation : std::uint16_t {
     kListenTcp = 3,
     kBindUdp = 4,
     kAcceptTcp = 5,
+    kConnectUdpMulticast = 6,
+    kJoinUdpMulticast = 7,
 };
 
 enum class Status : std::uint16_t {
@@ -44,7 +46,8 @@ struct RequestV1 {
 
 // Version 2 gives the word that was reserved in v1 an explicit meaning.  It
 // is the requested local/source port for CONNECT operations.  A zero value
-// retains v1's kernel-assigned ephemeral-port behaviour.
+// retains v1's kernel-assigned ephemeral-port behaviour for legacy unicast
+// connects. kConnectUdpMulticast requires an observed non-zero source port.
 struct RequestV2 {
     std::uint32_t magic;
     std::uint16_t version;

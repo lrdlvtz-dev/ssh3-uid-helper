@@ -76,7 +76,7 @@ diff --git a/cmd/ssh3-server.go b/cmd/ssh3-server.go
  		}
  	}()
  	return nil
-@@ -893,5 +899,10 @@
+@@ -893,5 +899,18 @@
  func handleUDPReverseForwardingChannel(ctx context.Context, user *unix_util.User, conv *ssh3.Conversation, ch *ssh3.UDPReverseForwardingChannelImpl) error {
 -	conn, err := ListenUDPWithAutoMulticast(ch.LocalAddr,"")
 -	//conn, err := net.ListenUDP("udp", ch.LocalAddr)
@@ -86,10 +86,18 @@ diff --git a/cmd/ssh3-server.go b/cmd/ssh3-server.go
 +		ch.Close()
 +		return err
 +	}
-+	conn, err := bindIdentityUDP(uint32(user.Uid), ch.LocalAddr)
++	var conn *net.UDPConn
++	var err error
++	if ch.LocalAddr != nil && ch.LocalAddr.IP.IsMulticast() {
++		// The privileged helper pins this join to its operator-configured
++		// --multicast-interface; the SSH3 request cannot select an interface.
++		conn, err = bindIdentityUDPMulticast(uint32(user.Uid), ch.LocalAddr)
++	} else {
++		conn, err = bindIdentityUDP(uint32(user.Uid), ch.LocalAddr)
++	}
  	if err != nil {
  		log.Error().Msgf("could not listen on UDP %s: %s", ch.LocalAddr, err)
-@@ -902,18 +913,26 @@
+@@ -902,18 +919,26 @@
  	if ackErr := writeReverseSetupAck(ch, ssh3.ReverseSetupAckOK, ""); ackErr != nil {
  		// See handleTCPReverseForwardingChannel for the rationale: a
  		// successful Listen followed by a failed ack write must not

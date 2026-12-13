@@ -35,6 +35,8 @@ jobs:
           govulncheck -mode=binary "$RUNNER_TEMP/dial_uid.test"
       - name: Static and shell checks
         run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          actionlint
           sh tests/test-static.sh
           make -C endpoint test
           shellcheck tests/*.sh
@@ -46,8 +48,27 @@ jobs:
         run: ./tests/test-ssh3-integration.sh
       - name: Validate CMXsafe release contract
         run: |
-          ./scripts/build_cmxsafe_release.sh 0.1.0-test "$(git rev-parse HEAD)" "$RUNNER_TEMP/cmxsafe-release"
-          ./tests/test-release-contract.sh "$RUNNER_TEMP/cmxsafe-release"
+          release_dir="$RUNNER_TEMP/cmxsafe-release"
+          repro_dir="$RUNNER_TEMP/cmxsafe-release-repro"
+          ./scripts/build_cmxsafe_release.sh 0.1.0-test "$(git rev-parse HEAD)" "$release_dir"
+          ./scripts/build_cmxsafe_release.sh 0.1.0-test "$(git rev-parse HEAD)" "$repro_dir"
+          ./tests/test-release-contract.sh "$release_dir"
+          ./tests/test-release-contract.sh "$repro_dir"
+          ./tests/test-release-reproducible.sh "$release_dir" "$repro_dir"
+          ./scripts/stage_release_sbom.sh "$release_dir" "$RUNNER_TEMP/cmxsafe-sbom-root"
+      - name: Install pinned Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@fffec3d851af758d56fee099cf3fbf8aa8779843 # v0.24.3
+        with:
+          syft-version: v1.57.2
+      - name: Generate and validate SPDX SBOM from unpacked binaries
+        run: |
+          "${{ steps.syft.outputs.cmd }}" scan "dir:$RUNNER_TEMP/cmxsafe-sbom-root" \
+            --config .syft.yaml \
+            --source-name ssh3-uid-helper \
+            --source-version 0.1.0-test \
+            --output "spdx-json=$RUNNER_TEMP/ssh3-uid-helper.spdx.json"
+          ./tests/test-spdx-sbom.sh "$RUNNER_TEMP/ssh3-uid-helper.spdx.json"
       - name: Kernel and nftables integration
         run: |
           docker build -t cmxsafe-ssh3-helper-test -f tests/Dockerfile .

@@ -38,8 +38,9 @@ authenticated UID
   -> bounded NSS primary and supplementary GID vector
   -> canonical 32-hex username
   -> canonical source IPv6
-  -> bind(canonical IPv6, ephemeral, requested source, or service port)
-  -> connect(destination) or listen/receive
+  -> bind(canonical IPv6, ephemeral, requested source, or unicast service port)
+     or bind(authorized multicast group and service port)
+  -> connect(destination), listen/receive, or join an IPv6 multicast group
   -> SCM_RIGHTS back to SSH3
 ```
 
@@ -60,11 +61,13 @@ Before creating the network socket, the worker installs exactly that bounded
 group vector, drops its real/effective/saved GID and UID, disables retained
 capabilities and sets `no_new_privs`. It verifies the resulting UID, primary
 GID, complete group vector, keep-caps state and `no_new_privs` state. Only then
-does it create an `AF_INET6` socket, bind the canonical source address and
-connect to the requested destination.
+does it create an `AF_INET6` socket. Unicast and multicast publisher sockets
+bind the canonical source address; multicast subscriber sockets bind the exact
+group on the requested service port so the kernel can deliver group traffic
+without admitting unicast sent to that port.
 
 NSS membership is deliberately evaluated in the short-lived worker for each
-new connect, bind, listen or accept operation; it is not cached by the root
+new connect, bind, listen, join or accept operation; it is not cached by the root
 accept loop and is not supplied by the SSH3 peer. Once an updated group
 database is visible and acknowledged, requests whose NSS snapshot starts
 after that boundary no longer receive a removed GID. A concurrent request that
@@ -89,24 +92,30 @@ kernel-assigned ephemeral source port for outbound connections. Version 2
 contains:
 
 - magic and protocol version;
-- operation (`TCP_CONNECT`, `UDP_CONNECT`, `TCP_LISTEN`, `UDP_BIND` or
-  `TCP_ACCEPT`);
+- operation (`TCP_CONNECT`, `UDP_CONNECT`, `TCP_LISTEN`, `UDP_BIND`,
+  `TCP_ACCEPT`, `CONNECT_UDP_MULTICAST` or `JOIN_UDP_MULTICAST`);
 - random request identifier;
 - authenticated UID;
-- destination IPv6 and port for connections, or only the service port for a
-  listener/bind request;
-- a source port for `TCP_CONNECT` and `UDP_CONNECT` (zero asks the kernel for
-  an ephemeral port, as in v1).
+- destination IPv6 and port for connections, only the service port for a
+  unicast listener/bind request, or the group IPv6 and service port for a
+  multicast join;
+- a source port for `TCP_CONNECT`, `UDP_CONNECT` and
+  `CONNECT_UDP_MULTICAST` (zero asks the kernel for an ephemeral port on the
+  two legacy unicast operations, as in v1).
 
-A non-zero v2 source port is restricted to `1024..65535`. Ports `1..1023`, a
-non-zero source-port word in v1, and a source port on a service operation are
-rejected before socket creation. The worker binds the canonical IPv6 and
-requested port only after dropping UID, GID and capabilities. If the tuple is
+A non-zero v2 source port is restricted to `1024..65535`.
+`CONNECT_UDP_MULTICAST` requires that non-zero port so the publisher preserves
+the source port observed by SSH3; it never substitutes an ephemeral port.
+Ports `1..1023`, a non-zero source-port word in v1, and a source port on a
+service operation are rejected before socket creation. The worker binds the
+canonical IPv6 and requested port only after dropping UID, GID and
+capabilities. If the tuple is
 being reused after a completed TCP connection, `TCP_CONNECT` enables
 `SO_REUSEADDR` and retries only `EADDRINUSE`/`EADDRNOTAVAIL` within the global
 connect timeout. An identical tuple that is still established times out and
 fails closed; the daemon never falls back to another port or wildcard address.
-UDP connects and service sockets retain their previous reuse behaviour.
+Unicast UDP connects and service sockets retain their previous reuse
+behaviour.
 
 A service request cannot supply a bind address: those 16 request bytes must be
 zero and the daemon always binds the IPv6 derived from the UID. TCP listeners
@@ -126,6 +135,42 @@ service identity, and only then calls `accept4()` and returns the connected
 descriptor. The Go `identityTCPListener` performs this transparently for every
 accepted connection. Extra, missing, UDP, root-owned or endpoint-mismatched
 descriptors are rejected.
+
+IPv6 multicast uses two new, explicit v2 operations without changing the
+40-byte wire size or the meaning of any v1/v2 unicast operation. Both require
+an unscoped IPv6 multicast address in one of the assigned scopes: realm-local
+(`3`), admin-local (`4`), site-local (`5`), organization-local (`8`) or global
+(`e`). Interface-local, link-local, unassigned and reserved scopes are rejected.
+Ordinary `UDP_CONNECT` still rejects every multicast destination and ordinary
+`UDP_BIND` still requires a zero destination field.
+
+The regression address `ff35:40:fd00::8000:cafe` is deliberately an RFC 3306
+prefix-based group: scope `5`, prefix length `64`, prefix `fd00::/64`, and the
+RFC 3307 dynamic Group ID `0x8000cafe` (at least `0x80000000`).
+
+Multicast operations are disabled unless the daemon starts with exactly one
+`--multicast-interface IFACE`. Startup validates that the interface exists, is
+UP, multicast-capable and is not loopback. `CONNECT_UDP_MULTICAST` sets
+`IPV6_MULTICAST_IF` to that fixed interface and explicitly enables
+`IPV6_MULTICAST_LOOP`; it never relies on the namespace's default multicast
+route. `JOIN_UDP_MULTICAST` is restricted to ports
+`1024..65535`. After the worker has dropped to the authenticated UID/GID vector,
+it creates an IPv6-only UDP socket, enables `SO_REUSEADDR` and `SO_REUSEPORT`,
+disables `IPV6_MULTICAST_ALL`, binds the exact `group:port`, and applies
+one `IPV6_JOIN_GROUP` on that same fixed interface. It never joins `eth0`,
+`net1`, or any other interface implicitly. Each authenticated SSH3 session
+receives its own socket. Multiple authorized sessions may therefore join the
+same group and port, and the Linux kernel delivers a copy to each; the helper
+and SSH3 do not implement a user-space fanout loop. Disabling
+`IPV6_MULTICAST_ALL` prevents a socket from receiving traffic solely because a
+different process joined another group on the same port. The exact group bind
+also prevents unicast addressed to the same service port from entering a
+multicast listener.
+
+The release manifest advertises both `ipv6-multicast-connect-join-v1` and
+`ipv6-multicast-pinned-interface-v1`. A control plane must require the second
+capability before enabling multicast; the first capability alone does not prove
+that traffic is isolated to an operator-selected gateway interface.
 
 The response repeats the version and request identifier, returns a structured
 status and system errno, and includes exactly one `SCM_RIGHTS` descriptor only
@@ -180,6 +225,12 @@ Unix and IPv6 sockets, and applies filesystem, namespace and device hardening.
 The socket is `0660 root:ssh3-helper`; the current SSH3 deployment calls it as
 root and is additionally checked as UID 0 by the daemon.
 
+The packaged unit intentionally leaves multicast disabled. A deployment that
+enables it must extend the daemon command with a dedicated, trusted gateway bus,
+for example `--multicast-interface cmxmcast0`. Do not select an endpoint-facing
+or general-purpose interface. CMXsafe's Kubernetes deployment supplies the
+fixed interface explicitly rather than allowing a request to choose one.
+
 The signed archive also contains `cmxsafe-endpointd`, `ENDPOINTD.md`, and its
 NOTICE. Install that binary only on endpoint systems that participate in Mirror
 Sockets and follow `ENDPOINTD.md`; it requires a separately protected Unix
@@ -217,9 +268,12 @@ go test ./cmd/ssh3-server
 All server-side SSH3 port-forwarding sockets use the authenticated
 `unix_util.User.Uid`. Direct TCP/UDP forwarding uses `CONNECT_TCP` and
 `CONNECT_UDP`; reverse TCP uses `LISTEN_TCP` plus one `TCP_ACCEPT` per accepted
-connection; reverse UDP uses `UDP_BIND`. A reverse bind must name the canonical
-IPv6 of the authenticated identity. Wildcard, IPv4, loopback, multicast and a
-different user's IPv6 are rejected. There is no root-owned fallback: a helper
+connection; reverse UDP uses `UDP_BIND`. A unicast reverse bind must name the
+canonical IPv6 of the authenticated identity. Wildcard, IPv4, loopback and a
+different user's IPv6 are rejected. An explicitly multicast reverse bind uses
+`JOIN_UDP_MULTICAST` instead. Multicast direct forwarding requires the
+observed source port and uses `CONNECT_UDP_MULTICAST`; legacy clients that do
+not carry that port fail closed. There is no root-owned fallback: a helper
 error fails the forwarding setup or data channel closed.
 
 Only the server-side sockets inside the CMXsafe gateway use this helper. The
@@ -240,12 +294,17 @@ The permanent suite contains:
 
 - Go unit tests for encoding, IPv6-only validation, delayed `SCM_RIGHTS`
   reception, peer authentication, v1/v2 encoding, source-port range checks,
-  and returned-FD ownership and local/remote endpoint validation;
+  multicast scope validation, and returned-FD ownership and local/remote
+  endpoint validation;
 - static security assertions that exclude the `/tmp` endpoint, textual
   UID/GID protocol and IPv4 socket family;
 - a disposable privileged-container test that creates canonical client and
   service accounts and proves real TCP/UDP connects, TCP listen, UDP bind,
   canonical IPv6 endpoints and the UID observed by Netfilter;
+- a kernel multicast regression that obtains two independently owned sockets
+  for the same IPv6 group and port, proves that both receive one publisher's
+  datagram, proves that a socket joined to a different group does not, and
+  rejects unicast addressed to the same UDP service port;
 - a live patched-SSH3 E2E that moves traffic through direct and reverse TCP
   and UDP port forwardings while every server-side socket uses the helper;
 - malformed request, invalid identity, privileged source port, occupied source
@@ -289,14 +348,20 @@ leases keep the `/128` present until the final release, and that replies return
 without crossing channel payloads. An occupied Identity Socket port and a
 stopped endpoint daemon are both checked to fail closed.
 
-The default input is `ssh3-cmxsafe` commit
-`92eb43fe668758e79d7e4b8b0228b32a2ad00e5d`. Set `SSH3_CMXSAFE_REPO` to use a
+The default input and release workflows are pinned to `ssh3-cmxsafe` commit
+`6af6213abba46a865d94d36ec33c0e5fb2bdb9d3`. Set `SSH3_CMXSAFE_REPO` to use a
 different local checkout and `SSH3_CMXSAFE_COMMIT` to select another immutable
-revision. Docker with privileged-container support is required; all network
-namespaces are created inside the disposable container and removed on exit.
-The Linux-only GitHub Actions workflow in `.github/workflows/mirror-e2e.yml`
-checks out that exact SSH3 revision and runs the same privileged-container test;
-there is deliberately no macOS or BSD matrix for these Linux kernel features.
+revision. That pin validates the merged Identity/Mirror Socket baseline; it is
+not advanced to an unmerged SSH3 multicast branch. The helper's local wire
+contract fixes `CONNECT_UDP_MULTICAST` and `JOIN_UDP_MULTICAST` as operations 6
+and 7, while coordinated SSH3/helper multicast acceptance remains a CMXsafe
+gate and must pass there before the remote integration pin moves.
+
+Docker with privileged-container support is required; all network namespaces
+are created inside the disposable container and removed on exit. The
+Linux-only GitHub Actions workflow in `.github/workflows/mirror-e2e.yml` checks
+out that exact SSH3 revision and runs the same privileged-container test; there
+is deliberately no macOS or BSD matrix for these Linux kernel features.
 
 The historical IPv4/socket proof-of-concept programs, unauthenticated daemon
 v1, textual client and host-specific test orchestrator have been removed. The
@@ -313,6 +378,13 @@ used to bypass the helper.
   never shares the protected port.
 - Requested outbound source port already owned: the helper fails closed with
   `EADDRINUSE`; it never silently selects a different source port.
+- Missing `--multicast-interface`: unicast operations remain available, while
+  both multicast operations fail with `ENODEV` and return no descriptor.
+- Configured multicast interface missing, down, loopback or not
+  multicast-capable: daemon startup fails closed.
+- The fixed interface rejects the group join or outbound interface selection:
+  the multicast request fails and no descriptor is returned; the daemon never
+  retries on another interface.
 - Missing Security Context: the socket may be created, but the external
   enforcer blocks its traffic.
 - Enforcer unhealthy: gateway readiness remains failed closed; the helper does

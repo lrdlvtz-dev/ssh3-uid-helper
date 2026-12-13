@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <linux/if_addr.h>
 #include <linux/if_link.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
@@ -23,6 +24,9 @@
 
 #ifndef IFA_F_NOPREFIXROUTE
 #define IFA_F_NOPREFIXROUTE 0x200
+#endif
+#ifndef IFA_F_NODAD
+#define IFA_F_NODAD 0x02
 #endif
 
 #define DEFAULT_SOCKET "/run/cmxsafe/endpointd.sock"
@@ -254,13 +258,17 @@ static int change_address(const char *operation, const char *iface, const char *
     struct { struct nlmsghdr n; struct ifaddrmsg i; char data[128]; } request;
     memset(&request, 0, sizeof(request));
     request.n.nlmsg_len = NLMSG_LENGTH(sizeof(request.i));
-    request.n.nlmsg_type = strcmp(operation, "add") == 0 ? RTM_NEWADDR : RTM_DELADDR;
-    if (strcmp(operation, "add") == 0) request.n.nlmsg_flags = NLM_F_CREATE | NLM_F_EXCL;
+    bool adding = strcmp(operation, "add") == 0;
+    request.n.nlmsg_type = adding ? RTM_NEWADDR : RTM_DELADDR;
+    if (adding) request.n.nlmsg_flags = NLM_F_CREATE | NLM_F_EXCL;
     request.i.ifa_family = AF_INET6;
     request.i.ifa_prefixlen = 128;
     request.i.ifa_scope = RT_SCOPE_UNIVERSE;
     request.i.ifa_index = index;
     uint32_t flags = IFA_F_PERMANENT | IFA_F_NOPREFIXROUTE;
+    /* A netlink ACK precedes IPv6 DAD completion.  These /128 aliases live on
+     * our private dummy link, so skip DAD and make them bindable on return. */
+    if (adding) flags |= IFA_F_NODAD;
     int rc = addattr((struct nlmsghdr *)&request, sizeof(request), IFA_LOCAL, &address, sizeof(address));
     if (!rc) rc = addattr((struct nlmsghdr *)&request, sizeof(request), IFA_ADDRESS, &address, sizeof(address));
     if (!rc) rc = addattr((struct nlmsghdr *)&request, sizeof(request), IFA_FLAGS, &flags, sizeof(flags));

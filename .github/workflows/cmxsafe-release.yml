@@ -59,6 +59,8 @@ jobs:
           go test -c -o /tmp/dial_uid.test src/dial_uid.go src/dial_uid_test.go src/dial_uid_integration_test.go
           go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
           govulncheck -mode=binary /tmp/dial_uid.test
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          actionlint
           sh tests/test-static.sh
           make -C endpoint test
           shellcheck scripts/*.sh tests/*.sh
@@ -83,16 +85,29 @@ jobs:
           else
             version="$VALIDATION_VERSION"
           fi
+          printf 'CMXSAFE_RELEASE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
           ./scripts/build_cmxsafe_release.sh "$version" "$GITHUB_SHA" dist
+          ./scripts/build_cmxsafe_release.sh "$version" "$GITHUB_SHA" "$RUNNER_TEMP/cmxsafe-release-repro"
           ./tests/test-release-contract.sh dist
+          ./tests/test-release-contract.sh "$RUNNER_TEMP/cmxsafe-release-repro"
+          ./tests/test-release-reproducible.sh dist "$RUNNER_TEMP/cmxsafe-release-repro"
+          ./scripts/stage_release_sbom.sh dist "$RUNNER_TEMP/cmxsafe-sbom-root"
 
-      - name: Generate SPDX SBOM
-        uses: anchore/sbom-action@fffec3d851af758d56fee099cf3fbf8aa8779843 # v0.24.3
+      - name: Install pinned Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@fffec3d851af758d56fee099cf3fbf8aa8779843 # v0.24.3
         with:
-          path: ./dist
-          format: spdx-json
-          output-file: ./dist/ssh3-uid-helper.spdx.json
-          upload-artifact: false
+          syft-version: v1.57.2
+
+      - name: Generate and validate SPDX SBOM from unpacked binaries
+        shell: bash
+        run: |
+          "${{ steps.syft.outputs.cmd }}" scan "dir:$RUNNER_TEMP/cmxsafe-sbom-root" \
+            --config .syft.yaml \
+            --source-name ssh3-uid-helper \
+            --source-version "$CMXSAFE_RELEASE_VERSION" \
+            --output spdx-json=./dist/ssh3-uid-helper.spdx.json
+          ./tests/test-spdx-sbom.sh ./dist/ssh3-uid-helper.spdx.json
 
       - name: Finalize checksums
         shell: bash

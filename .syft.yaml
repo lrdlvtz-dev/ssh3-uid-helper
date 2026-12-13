@@ -1,0 +1,8 @@
+file:
+  metadata:
+    # Release archives contain stripped native executables rather than a
+    # package-manager database. Preserve every staged file and its digest in
+    # SPDX instead of emitting only the packages Syft can infer from ELF data.
+    selection: all
+    digests:
+      - sha256

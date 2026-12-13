@@ -3,6 +3,7 @@ import array
 import errno
 import ipaddress
 import os
+import select
 import socket
 import struct
 import sys
@@ -13,6 +14,12 @@ VERSION = 2
 LEGACY_VERSION = 1
 REQUEST = struct.Struct("!IHHQIHH16s")
 RESPONSE = struct.Struct("!IHHQII")
+OP_CONNECT_UDP_MULTICAST = 6
+OP_JOIN_UDP_MULTICAST = 7
+# RFC 3306: flags=3, scope=5, plen=64, prefix=fd00::/64. Both RFC
+# 3307 dynamic Group IDs are in the >= 0x80000000 range.
+MULTICAST_GROUP = "ff35:40:fd00::8000:cafe"
+OTHER_MULTICAST_GROUP = "ff35:40:fd00::8000:beef"
 
 
 def exchange(path, uid, operation, destination, port, expected_status=0, hold=0,
@@ -80,7 +87,7 @@ def malformed(path):
     assert status == 1, status
 
 
-def expect_raw_status(path, payload, expected, passed_fds=None):
+def expect_raw_status(path, payload, expected, passed_fds=None, expected_errno=None):
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     connection.settimeout(5)
     connection.connect(path)
@@ -93,7 +100,10 @@ def expect_raw_status(path, payload, expected, passed_fds=None):
         connection.sendall(payload)
     response = connection.recv(RESPONSE.size)
     assert len(response) == RESPONSE.size
-    assert RESPONSE.unpack(response)[2] == expected, RESPONSE.unpack(response)
+    unpacked = RESPONSE.unpack(response)
+    assert unpacked[2] == expected, unpacked
+    if expected_errno is not None:
+        assert unpacked[4] == expected_errno, unpacked
 
 
 def invalid_packets(path):
@@ -128,6 +138,54 @@ def invalid_packets(path):
     accept_without_fd[6:8] = struct.pack("!H", 5)
     accept_without_fd[24:40] = b"\x00" * 16
     cases.append((accept_without_fd, 1))
+    multicast_connect = bytearray(valid)
+    multicast_connect[6:8] = struct.pack("!H", OP_CONNECT_UDP_MULTICAST)
+    multicast_connect[22:24] = struct.pack("!H", 24006)
+    multicast_connect[24:40] = ipaddress.IPv6Address(MULTICAST_GROUP).packed
+    legacy_multicast_connect = bytearray(multicast_connect)
+    legacy_multicast_connect[4:6] = struct.pack("!H", LEGACY_VERSION)
+    cases.append((legacy_multicast_connect, 1))
+    multicast_without_source = bytearray(multicast_connect)
+    multicast_without_source[22:24] = b"\x00\x00"
+    cases.append((multicast_without_source, 4))
+    multicast_connect_unicast = bytearray(multicast_connect)
+    multicast_connect_unicast[24:40] = ipaddress.IPv6Address("fd00::20").packed
+    cases.append((multicast_connect_unicast, 4))
+    multicast_connect_loopback = bytearray(multicast_connect)
+    multicast_connect_loopback[24:40] = ipaddress.IPv6Address("::1").packed
+    cases.append((multicast_connect_loopback, 4))
+    multicast_connect_link_local = bytearray(multicast_connect)
+    multicast_connect_link_local[24:40] = ipaddress.IPv6Address("ff02::cafe").packed
+    cases.append((multicast_connect_link_local, 4))
+    multicast_join = bytearray(valid)
+    multicast_join[6:8] = struct.pack("!H", OP_JOIN_UDP_MULTICAST)
+    multicast_join[20:22] = struct.pack("!H", 16354)
+    multicast_join[24:40] = ipaddress.IPv6Address(MULTICAST_GROUP).packed
+    multicast_join_with_source = bytearray(multicast_join)
+    multicast_join_with_source[22:24] = struct.pack("!H", 24006)
+    cases.append((multicast_join_with_source, 4))
+    multicast_join_unicast = bytearray(multicast_join)
+    multicast_join_unicast[24:40] = ipaddress.IPv6Address("fd00::20").packed
+    cases.append((multicast_join_unicast, 4))
+    multicast_join_unspecified = bytearray(multicast_join)
+    multicast_join_unspecified[24:40] = ipaddress.IPv6Address("::").packed
+    cases.append((multicast_join_unspecified, 4))
+    multicast_join_privileged = bytearray(multicast_join)
+    multicast_join_privileged[20:22] = struct.pack("!H", 443)
+    cases.append((multicast_join_privileged, 4))
+    legacy_multicast_join = bytearray(multicast_join)
+    legacy_multicast_join[4:6] = struct.pack("!H", LEGACY_VERSION)
+    cases.append((legacy_multicast_join, 1))
+    legacy_udp_multicast = bytearray(valid)
+    legacy_udp_multicast[6:8] = struct.pack("!H", 2)
+    legacy_udp_multicast[24:40] = ipaddress.IPv6Address(MULTICAST_GROUP).packed
+    cases.append((legacy_udp_multicast, 4))
+    for scope in (0, 1, 2, 6, 7, 9, 10, 11, 12, 13, 15):
+        invalid_scope = bytearray(multicast_connect)
+        invalid_scope[24:40] = ipaddress.IPv6Address(
+            f"ff3{scope:x}:40:fd00::8000:cafe"
+        ).packed
+        cases.append((invalid_scope, 4))
     for payload, expected in cases:
         expect_raw_status(path, payload, expected)
 
@@ -171,6 +229,154 @@ def protocol_versions_and_source_ports(path, uid):
         expect_raw_status(path, conflict, 5)
     finally:
         udp.close()
+
+
+def request_multicast_socket(path, uid, operation, group, port, source_port=0):
+    request_id = 0xA100000000000000 | operation
+    payload = REQUEST.pack(
+        MAGIC,
+        VERSION,
+        operation,
+        request_id,
+        uid,
+        port,
+        source_port,
+        ipaddress.IPv6Address(group).packed,
+    )
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    connection.settimeout(5)
+    connection.connect(path)
+    connection.sendall(payload)
+    response, ancillary, flags, _ = connection.recvmsg(
+        RESPONSE.size, socket.CMSG_SPACE(4)
+    )
+    assert len(response) == RESPONSE.size and not flags
+    actual = RESPONSE.unpack(response)
+    assert actual == (MAGIC, VERSION, 0, request_id, 0, 0), actual
+    descriptors = array.array("i")
+    for level, kind, data in ancillary:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            descriptors.frombytes(data[: len(data) - (len(data) % descriptors.itemsize)])
+    assert len(descriptors) == 1, descriptors
+    result = socket.socket(fileno=descriptors[0])
+    result.settimeout(2)
+    assert result.family == socket.AF_INET6
+    assert os.fstat(result.fileno()).st_uid == uid
+    assert result.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY) == 1
+    if operation == OP_CONNECT_UDP_MULTICAST:
+        expected_ifindex = socket.if_nametoindex("cmxmcast0")
+        assert result.getsockopt(
+            socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF
+        ) == expected_ifindex
+        assert result.getsockopt(
+            socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_LOOP
+        ) == 1
+        assert result.getsockname()[:2] == ("fd00::10", source_port), result.getsockname()
+        assert result.getpeername()[:2] == (group, port), result.getpeername()
+    else:
+        assert result.getsockname()[:2] == (group, port), result.getsockname()
+        assert result.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR) == 1
+        assert result.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT) == 1
+    return result
+
+
+def multicast_disabled_without_interface(path, uid):
+    # The option gates only multicast: the existing unicast UDP operation must
+    # still return an identity-owned descriptor when it is omitted.
+    request_id = 0xA200000000000002
+    payload = REQUEST.pack(
+        MAGIC,
+        VERSION,
+        2,
+        request_id,
+        uid,
+        15353,
+        0,
+        ipaddress.IPv6Address("fd00::20").packed,
+    )
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    connection.settimeout(5)
+    connection.connect(path)
+    connection.sendall(payload)
+    response, ancillary, flags, _ = connection.recvmsg(
+        RESPONSE.size, socket.CMSG_SPACE(4)
+    )
+    assert not flags
+    assert RESPONSE.unpack(response) == (MAGIC, VERSION, 0, request_id, 0, 0)
+    descriptors = array.array("i")
+    for level, kind, data in ancillary:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            descriptors.frombytes(data[: len(data) - (len(data) % descriptors.itemsize)])
+    assert len(descriptors) == 1, descriptors
+    identity_socket = socket.socket(fileno=descriptors[0])
+    assert os.fstat(identity_socket.fileno()).st_uid == uid
+    identity_socket.close()
+    connection.close()
+
+    for operation in (OP_CONNECT_UDP_MULTICAST, OP_JOIN_UDP_MULTICAST):
+        request_id = 0xA200000000000000 | operation
+        payload = REQUEST.pack(
+            MAGIC,
+            VERSION,
+            operation,
+            request_id,
+            uid,
+            16354,
+            24006 if operation == OP_CONNECT_UDP_MULTICAST else 0,
+            ipaddress.IPv6Address(MULTICAST_GROUP).packed,
+        )
+        expect_raw_status(path, payload, 5, expected_errno=errno.ENODEV)
+
+
+def multicast_kernel_fanout(path, publisher_uid, subscriber_uid):
+    group = MULTICAST_GROUP
+    other_group = OTHER_MULTICAST_GROUP
+    port = 16354
+    first = request_multicast_socket(
+        path, publisher_uid, OP_JOIN_UDP_MULTICAST, group, port
+    )
+    second = request_multicast_socket(
+        path, subscriber_uid, OP_JOIN_UDP_MULTICAST, group, port
+    )
+    unrelated = request_multicast_socket(
+        path, publisher_uid, OP_JOIN_UDP_MULTICAST, other_group, port
+    )
+    sender = request_multicast_socket(
+        path, publisher_uid, OP_CONNECT_UDP_MULTICAST, group, port, source_port=24006
+    )
+    try:
+        message = b"kernel-multicast-fanout"
+        assert sender.send(message) == len(message)
+        for receiver in (first, second):
+            payload, peer = receiver.recvfrom(4096)
+            assert payload == message, payload
+            assert peer[:2] == ("fd00::10", 24006), peer
+        unrelated.settimeout(0.25)
+        try:
+            unexpected = unrelated.recvfrom(4096)
+        except TimeoutError:
+            pass
+        else:
+            raise AssertionError(f"different multicast group received datagram: {unexpected!r}")
+
+        # A wildcard bind would let unrelated unicast sent to the same UDP
+        # service port enter one of the reusable listeners. Binding each
+        # listener to its exact group must keep every such socket unreadable.
+        unicast_sender = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        try:
+            unicast_sender.bind(("fd00::11", 0))
+            unicast_sender.sendto(b"unicast-must-not-enter-group", ("fd00::10", port))
+            readable, _, _ = select.select([first, second, unrelated], [], [], 0.3)
+            if readable:
+                leaked = [(item.getsockname(), item.recvfrom(4096)) for item in readable]
+                raise AssertionError(f"unicast entered multicast listener: {leaked!r}")
+        finally:
+            unicast_sender.close()
+    finally:
+        sender.close()
+        unrelated.close()
+        second.close()
+        first.close()
 
 
 def fixed_tcp_tuple_reuse(path, uid):
@@ -373,6 +579,10 @@ if __name__ == "__main__":
         protocol_versions_and_source_ports(path, int(sys.argv[3]))
     elif command == "tcp-fixed-reuse":
         fixed_tcp_tuple_reuse(path, int(sys.argv[3]))
+    elif command == "multicast-fanout":
+        multicast_kernel_fanout(path, int(sys.argv[3]), int(sys.argv[4]))
+    elif command == "multicast-disabled":
+        multicast_disabled_without_interface(path, int(sys.argv[3]))
     elif command == "hold-tcp":
         hold_tcp_across_membership_change(
             path, int(sys.argv[3]), sys.argv[4], sys.argv[5]

@@ -47,7 +47,7 @@ def main() -> None:
     require_only_helper(
         source,
         "handleUDPReverseForwardingChannel",
-        ("bindIdentityUDP", "<-ctx.Done()", "conn.Close()"),
+        ("bindIdentityUDP", "bindIdentityUDPMulticast", "<-ctx.Done()", "conn.Close()"),
     )
     print("SSH3 forwarding socket guard passed")
 

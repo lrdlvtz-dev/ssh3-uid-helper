@@ -19,6 +19,8 @@ jq -e '
     .protocol == {name:"cmxsafe-endpoint-lease", version:1}) and
   (.capabilities | index("cmxsafe-uid-helper-protocol-v2")) != null and
   (.capabilities | index("nss-supplementary-gid-socket-credentials-v1")) != null and
+  (.capabilities | index("ipv6-multicast-connect-join-v1")) != null and
+  (.capabilities | index("ipv6-multicast-pinned-interface-v1")) != null and
   (.capabilities | index("supplementary-group-clearing")) == null and
   (.capabilities | index("cmxsafe-endpoint-lease-protocol-v1")) != null and
   (.capabilities | index("canonical-ipv6-endpoint-alias-leases")) != null and

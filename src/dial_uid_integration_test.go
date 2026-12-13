@@ -31,6 +31,60 @@ func assertSocketUID(t *testing.T, connection syscall.Conn, expected uint32) {
 	}
 }
 
+func TestRealDaemonMulticast(t *testing.T) {
+	if os.Getenv("CMXSAFE_HELPER_INTEGRATION") != "1" {
+		t.Skip("set CMXSAFE_HELPER_INTEGRATION=1 inside the disposable test container")
+	}
+	uid64, err := strconv.ParseUint(os.Getenv("CMXSAFE_HELPER_TEST_UID"), 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid := uint32(uid64)
+	serviceUID64, err := strconv.ParseUint(os.Getenv("CMXSAFE_HELPER_TEST_SERVICE_UID"), 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serviceUID := uint32(serviceUID64)
+	helperSocketPath = os.Getenv("CMXSAFE_HELPER_TEST_SOCKET")
+	helperExpectedUID = 0
+	group := &net.UDPAddr{IP: net.ParseIP("ff35:40:fd00::8000:d00d"), Port: 16355}
+	first, err := bindIdentityUDPMulticast(uid, group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := bindIdentityUDPMulticast(serviceUID, group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	assertSocketUID(t, first, uid)
+	assertSocketUID(t, second, serviceUID)
+	sender, err := dialIdentityUDPFrom(uid, 24007, group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	assertSocketUID(t, sender, uid)
+	message := []byte("go-kernel-multicast-fanout")
+	if _, err := sender.Write(message); err != nil {
+		t.Fatal(err)
+	}
+	for index, receiver := range []*net.UDPConn{first, second} {
+		if err := receiver.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		buffer := make([]byte, len(message))
+		length, peer, err := receiver.ReadFromUDP(buffer)
+		if err != nil {
+			t.Fatalf("receiver %d: %v", index, err)
+		}
+		if string(buffer[:length]) != string(message) || !peer.IP.Equal(net.ParseIP("fd00::10")) || peer.Port != 24007 {
+			t.Fatalf("receiver %d got payload=%q peer=%s", index, buffer[:length], peer)
+		}
+	}
+}
+
 func TestRealDaemonTCPAndUDP(t *testing.T) {
 	if os.Getenv("CMXSAFE_HELPER_INTEGRATION") != "1" {
 		t.Skip("set CMXSAFE_HELPER_INTEGRATION=1 inside the disposable test container")
